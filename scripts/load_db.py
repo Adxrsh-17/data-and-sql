@@ -10,7 +10,7 @@ import csv
 from pathlib import Path
 
 from backend.db.queries import activate_policy_version, get_connection
-from backend.ingestion.policy_parser import compute_policy_sha256, parse_policy_markdown
+from backend.db.policy_seed import compute_policy_sha256, parse_policy_markdown
 
 SCHEMA_PATH = Path("backend/db/schema.sql")
 INDEXES_PATH = Path("backend/db/indexes.sql")
