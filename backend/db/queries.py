@@ -75,12 +75,34 @@ def activate_policy_version(conn: Any, policy_sha256: str, rules: list[PolicyRul
 
 
 def compute_sql_flags(
+    conn_or_claim: Any,
+    claim_or_bill: ClaimForm | ExtractedBill,
+    bill: ExtractedBill | None = None,
+    daily_meal_limit: Decimal = Decimal("800.00"),
+) -> SQLFlags:
+    """Compute duplicate-bill and cross-claim daily meal cap flags in PostgreSQL.
+
+    Accepts either `(conn, claim, bill)` (used by DB tests) or `(claim, bill)`
+    (used by `PipelineServices` and `eval.run_eval`).
+    """
+    if isinstance(conn_or_claim, ClaimForm):
+        claim = conn_or_claim
+        actual_bill = claim_or_bill
+        assert isinstance(actual_bill, ExtractedBill)
+        with get_connection() as conn:
+            return _compute_sql_flags_with_conn(conn, claim, actual_bill, daily_meal_limit)
+
+    assert isinstance(claim_or_bill, ClaimForm)
+    assert bill is not None
+    return _compute_sql_flags_with_conn(conn_or_claim, claim_or_bill, bill, daily_meal_limit)
+
+
+def _compute_sql_flags_with_conn(
     conn: Any,
     claim: ClaimForm,
     bill: ExtractedBill,
     daily_meal_limit: Decimal = Decimal("800.00"),
 ) -> SQLFlags:
-    """Compute duplicate-bill and cross-claim daily meal cap flags in PostgreSQL."""
     is_duplicate = False
     duplicate_bill_id: int | None = None
     duplicate_source: str | None = None
@@ -248,3 +270,109 @@ def save_claim_and_decision(
                 ),
             )
     return claim_db_id, decision_id
+
+
+def check_health() -> tuple[bool, bool]:
+    """Return `(database_ok, active_policy)` for `GET /health`."""
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1;")
+                cur.execute("SELECT EXISTS (SELECT 1 FROM policy_versions WHERE is_active = true);")
+                policy_ok = bool(cur.fetchone()[0])
+        return True, policy_ok
+    except Exception:
+        return False, False
+
+
+def active_policy_version() -> int | None:
+    """Return the active policy version number, or None if unavailable."""
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT version FROM policy_versions WHERE is_active = true LIMIT 1;")
+                row = cur.fetchone()
+                return int(row[0]) if row else None
+    except Exception:
+        return None
+
+
+def save_evaluation(
+    claim: ClaimForm,
+    bill: ExtractedBill,
+    flags: SQLFlags,
+    decision: ClaimDecision,
+    latency_ms: int,
+) -> tuple[int, int]:
+    """Adapter expected by `backend.api.services` (`POST /claims/evaluate`)."""
+    enriched = decision.model_copy(update={"sql_flags": flags, "latency_ms": latency_ms})
+    with get_connection() as conn:
+        return save_claim_and_decision(conn, claim, bill, enriched)
+
+
+def get_claim_detail(claim_id: int) -> dict | None:
+    """Return claim, extracted bill, decision, and audit log for `GET /claims/{id}`."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT c.id, c.employee_id, c.grade, c.trip_purpose,
+                       c.travel_start, c.travel_end, c.manager_note, c.submitted_at,
+                       b.vendor, b.bill_number, b.bill_date, b.amount, b.category,
+                       b.gst_number, b.bill_sha256, b.raw_extracted,
+                       d.decision, d.rule_id, d.reason, d.model_version,
+                       a.sql_flags, a.retrieved_rules, a.latency_ms
+                FROM claims c
+                LEFT JOIN bills b ON b.claim_id = c.id
+                LEFT JOIN decisions d ON d.claim_id = c.id
+                LEFT JOIN audit_logs a ON a.decision_id = d.id
+                WHERE c.id = %s
+                ORDER BY d.id DESC
+                LIMIT 1;
+                """,
+                (claim_id,),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None
+
+    bill_obj = None
+    if row[14] is not None or row[8] is not None:
+        bill_obj = ExtractedBill(
+            vendor=row[8],
+            bill_number=row[9],
+            bill_date=row[10],
+            amount=row[11],
+            category=row[12] or "other",
+            gst_number=row[13],
+            bill_sha256=row[14] or "",
+            raw_extracted=row[15] or {},
+        )
+
+    decision_obj = None
+    if row[16] is not None:
+        decision_obj = ClaimDecision(
+            claim_id=row[0],
+            decision=row[16],
+            rule_id=row[17],
+            reason=row[18],
+            model_version=row[19],
+            retrieved_rules=row[21] or [],
+            latency_ms=row[22] or 0,
+        )
+
+    return {
+        "claim_id": int(row[0]),
+        "claim": {
+            "employee_id": row[1],
+            "grade": row[2],
+            "trip_purpose": row[3],
+            "travel_start": row[4].isoformat(),
+            "travel_end": row[5].isoformat(),
+            "manager_note": row[6],
+            "submitted_at": row[7].isoformat() if row[7] else None,
+        },
+        "bill": bill_obj,
+        "decision": decision_obj,
+        "audit": {"sql_flags": row[20] or {}, "retrieved_rules": row[21] or [], "latency_ms": row[22]},
+    }
