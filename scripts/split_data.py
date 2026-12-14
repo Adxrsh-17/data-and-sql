@@ -14,6 +14,8 @@ from pathlib import Path
 SPLIT_SEED = 20261214
 GENERATED_DIR = Path("data/generated")
 MANIFEST_PATH = Path("data/sample/sealed_split_manifest.json")
+SAMPLE_PATH = Path("data/sample/sample_claims.jsonl")
+SAMPLE_SIZE = 5
 
 
 def split_claims(
@@ -42,7 +44,7 @@ def split_claims(
         dev.extend(group[n_test:])
 
     # Adjust exact sealed count if rounding drifted
-    while len(sealed) > test_count and dev is not None:
+    while len(sealed) > test_count:
         dev.append(sealed.pop())
     while len(sealed) < test_count and dev:
         sealed.append(dev.pop())
@@ -67,6 +69,12 @@ def main() -> None:
             f.write(json.dumps(row) + "\n")
     with sealed_path.open("w", encoding="utf-8") as f:
         for row in sealed:
+            f.write(json.dumps(row) + "\n")
+
+    # Preview sample comes from dev claims only, so no sealed claim/label is ever committed as a sample.
+    SAMPLE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with SAMPLE_PATH.open("w", encoding="utf-8") as f:
+        for row in sorted(dev, key=lambda r: r["claim_id"])[:SAMPLE_SIZE]:
             f.write(json.dumps(row) + "\n")
 
     manifest = {

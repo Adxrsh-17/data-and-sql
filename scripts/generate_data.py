@@ -13,6 +13,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 SEED = 42
+HISTORY_SPAN_DAYS = 600  # 2025-01-01 .. 2026-08-23, strictly before the Nov-2026 claims
 GENERATED_DIR = Path("data/generated")
 SAMPLE_DIR = Path("data/sample")
 
@@ -22,6 +23,7 @@ PURPOSES = ["Client visit", "Implementation workshop", "Annual audit", "Site dep
 VENDORS_MEAL = ["Spice Garden", "Dakshin Bistro", "Cafe Mocha", "Highway Dhaba", "Biryani House"]
 VENDORS_CAB = ["Meru Cabs", "Uber India", "Ola Fleet", "Airport Express Cab", "City Cab"]
 VENDORS_HOTEL = ["Grand Residency", "Ginger Inn", "Lemon Tree Hotel", "Crown Plaza"]
+RARE_RULE_KINDS = ["R07", "R08", "R09", "R10", "R09"]
 VENDORS_TRAIN = ["IRCTC Shatabdi", "IRCTC Rajdhani", "IRCTC Duronto", "Southern Railway"]
 
 
@@ -36,6 +38,8 @@ def generate_claims(rng: random.Random, total: int = 100) -> list[dict]:
     """Generate ~100 realistic synthetic claims with messy edge cases and ground-truth labels."""
     claims: list[dict] = []
     base_date = date(2026, 11, 1)
+    # Clean-meal originals (bucket 1), reused by duplicate (bucket 9) and cumulative-cap (bucket 2) cases.
+    originals: dict[int, dict] = {}
 
     for idx in range(1, total + 1):
         cid = f"CLM-{idx:03d}"
@@ -49,15 +53,32 @@ def generate_claims(rng: random.Random, total: int = 100) -> list[dict]:
         manager_note: str | None = None
 
         bucket = idx % 10
-        if bucket in (1, 2):
+        if bucket == 2 and idx % 20 == 12:
+            # Cross-claim cap: same employee + same day as the clean meal at idx-1; the SUM exceeds 800
+            # although this bill alone is within the cap (only the SQL window total catches it).
+            prior = originals[idx - 1]
+            emp, t_start, t_end, b_date = prior["emp"], prior["t_start"], prior["t_end"], prior["b_date"]
+            vendor = rng.choice(VENDORS_MEAL)
+            amt = max(300, 801 - prior["amt"])
+            bill_text = (
+                f"Vendor: {vendor}\nBill No: ML-{idx:04d}\nDate: {b_date.isoformat()}\n"
+                f"GSTIN: {gst}\nDinner Meal\nGrand Total: Rs {amt}.00"
+            )
+            exp_dec, exp_rule, case_type = "reject", "R01", "meal_cumulative_cap"
+        elif bucket in (1, 2):
             # Clean eligible meal <= 800
             vendor = rng.choice(VENDORS_MEAL)
             amt = rng.choice([280, 420, 560, 740])
+            bill_no = f"ML-{idx:04d}"
             bill_text = (
-                f"Vendor: {vendor}\nBill No: ML-{idx:04d}\nDate: {b_date.isoformat()}\n"
+                f"Vendor: {vendor}\nBill No: {bill_no}\nDate: {b_date.isoformat()}\n"
                 f"GSTIN: {gst}\nBusiness Lunch Meal\nGrand Total: Rs {amt}.00"
             )
             exp_dec, exp_rule, case_type = "approve", "R01", "clean_meal"
+            originals[idx] = {
+                "emp": emp, "t_start": t_start, "t_end": t_end, "b_date": b_date,
+                "vendor": vendor, "bill_no": bill_no, "amt": amt,
+            }
         elif bucket == 3:
             # Meal exceeding single-bill 800 cap
             vendor = rng.choice(VENDORS_MEAL)
@@ -117,14 +138,37 @@ def generate_claims(rng: random.Random, total: int = 100) -> list[dict]:
             )
             exp_dec, exp_rule, case_type = "needs_more_info", "R05", "unclear_total"
         elif bucket == 9:
-            # Duplicate bill (duplicates CLM-(idx-8) from bucket 1)
-            ref_idx = max(1, idx - 8)
-            ref_date = base_date + timedelta(days=(ref_idx % 25) + 1)
+            # True duplicate: same (vendor, bill_number, bill_date, amount) as the clean meal at idx-8.
+            orig = originals[idx - 8]
             bill_text = (
-                f"Vendor: Spice Garden\nBill No: DUP-{ref_idx:04d}\nDate: {ref_date.isoformat()}\n"
-                f"GSTIN: {gst}\nBusiness Lunch Meal\nGrand Total: Rs 480.00"
+                f"Vendor: {orig['vendor']}\nBill No: {orig['bill_no']}\nDate: {orig['b_date'].isoformat()}\n"
+                f"GSTIN: {gst}\nBusiness Lunch Meal\nGrand Total: Rs {orig['amt']}.00"
             )
             exp_dec, exp_rule, case_type = "reject", "R06", "duplicate_bill"
+        elif idx % 20 == 0:
+            # Rarely-hit rules R07-R10 (rotating) so the policy twist has realistic neighbours.
+            kind = RARE_RULE_KINDS[(idx // 20 - 1) % len(RARE_RULE_KINDS)]
+            vendor = rng.choice(VENDORS_MEAL)
+            bill_no = f"RR-{idx:04d}"
+            gst_line = f"GSTIN: {gst}\n"
+            line_item, amt, b_when = "Business Lunch Meal", 450, b_date
+            if kind == "R07":
+                b_when = t_end + timedelta(days=5)  # outside travel window
+                exp_dec, case_type = "reject", "out_of_window"
+            elif kind == "R08":
+                line_item, amt = "Dinner Meal\nBeer x2 (alcohol)", 640
+                exp_dec, case_type = "reject", "alcohol_item"
+            elif kind == "R09":
+                gst_line, amt = "", 1250
+                exp_dec, case_type = "needs_more_info", "missing_gstin"
+            else:  # R10
+                purpose = "Personal weekend trip"
+                exp_dec, case_type = "reject", "invalid_purpose"
+            exp_rule = kind
+            bill_text = (
+                f"Vendor: {vendor}\nBill No: {bill_no}\nDate: {b_when.isoformat()}\n"
+                f"{gst_line}{line_item}\nGrand Total: Rs {amt}.00"
+            )
         else:
             # Hotel <= 4000 or approved > 4000
             vendor = rng.choice(VENDORS_HOTEL)
@@ -167,7 +211,7 @@ def generate_history_csv(path: Path, rng: random.Random, rows: int = 50_000) -> 
         writer.writerow(["employee_id", "bill_date", "vendor", "bill_number", "amount", "category"])
         for i in range(1, rows + 1):
             emp = rng.choice(EMPLOYEES)
-            b_date = (start + timedelta(days=rng.randint(0, 680))).isoformat()
+            b_date = (start + timedelta(days=rng.randint(0, HISTORY_SPAN_DAYS))).isoformat()
             cat = rng.choice(categories)
             vendor = rng.choice(vendors)
             bill_no = f"HIST-{i:06d}"
@@ -184,11 +228,6 @@ def main() -> None:
     claims_path = GENERATED_DIR / "claims.jsonl"
     with claims_path.open("w", encoding="utf-8") as f:
         for row in claims:
-            f.write(json.dumps(row) + "\n")
-
-    sample_path = SAMPLE_DIR / "sample_claims.jsonl"
-    with sample_path.open("w", encoding="utf-8") as f:
-        for row in claims[:5]:
             f.write(json.dumps(row) + "\n")
 
     history_path = GENERATED_DIR / "claims_history.csv"
